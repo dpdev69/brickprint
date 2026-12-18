@@ -7,9 +7,10 @@ containing every part on that plate as a component. Exceptions that write
 multiple objects per plate:
 
 - **Socket ceilings (`--ceilings recipe8`, default in `a1mini-petg-008-lego-v8`):**
-  every part instance is its own Bambu object, because height-range modifiers
+  each regular part is its own Bambu object, because height-range modifiers
   (`layer_config_ranges.xml`) and per-object brims/fit overrides apply per
-  object.
+  object. Support plates group by colour and identical overrides, then merge
+  height ranges within a group. Different trees have 15 mm clearance.
 - **Mixed-colour plates (`--mix-colours`):** one object per colour group (or
   one object per part under `recipe8`), because extruder assignment is per
   object.

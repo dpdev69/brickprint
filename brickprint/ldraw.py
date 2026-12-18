@@ -8,6 +8,7 @@ import re
 import struct
 import subprocess
 import tempfile
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import numpy as np
@@ -340,13 +341,38 @@ def _defects(V: np.ndarray, T: np.ndarray) -> tuple[int, int]:
 _ACTIVE_CACHE_ROOT: Path | None = None
 
 
+def _geometry_revision(library: Path, ldview: str) -> str:
+    """Fingerprint LDView and all possible part/subpart inputs once per build."""
+    digest = hashlib.sha256()
+
+    def add(path):
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            return
+        digest.update(os.fsencode(path))
+        digest.update(f"\0{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\n".encode())
+
+    if ldview:
+        add(Path(ldview).resolve())
+    add(library / "LDConfig.ldr")
+    for base in ("parts", "p"):
+        for directory, dirs, files in os.walk(library / base):
+            dirs.sort()
+            for name in sorted(files):
+                if name.lower().endswith(".dat"):
+                    add(os.path.join(directory, name))
+    return digest.hexdigest()
+
+
 class MeshCache:
     def __init__(self, cfg: dict):
         global _ACTIVE_CACHE_ROOT
         self.cfg = cfg
         self.ldraw = Path(cfg["ldraw_dir"])
         self.ldview = cfg.get("ldview", "")
-        key = " ".join((str(self.ldraw), *LDVIEW_GEOMETRY, "|", *LDVIEW_BASELINE,
+        key = " ".join((str(self.ldraw), _geometry_revision(self.ldraw, self.ldview),
+                        *LDVIEW_GEOMETRY, "|", *LDVIEW_BASELINE,
                         "|", *LDVIEW_FALLBACK))
         root = Path(cfg["cache_dir"]) / "meshes" / hashlib.sha1(key.encode()).hexdigest()[:12]
         root.mkdir(parents=True, exist_ok=True)
@@ -801,12 +827,20 @@ def read_bom(path: Path) -> list[dict]:
 
     lots = []
     with open(path, newline="", encoding="utf-8") as f:
-        for r in csv.DictReader(f):
+        reader = csv.DictReader(f)
+        for r in reader:
             part = (r.get("part_num") or "").strip()
             if not part:
                 continue
             color_id = str(r.get("color_id") or r.get("ldraw_color") or "0").strip()
-            qty = int(float(r.get("quantity") or 0))
+            raw = r.get("quantity") or "0"
+            try:
+                value = Decimal(raw)
+                if not value.is_finite() or value != value.to_integral_value():
+                    raise ValueError
+                qty = int(value)
+            except (InvalidOperation, ValueError):
+                raise SystemExit(f"{path}:{reader.line_num}: expected a whole quantity for {part}, got {raw!r}")
             if qty <= 0:
                 continue
             color_name = (r.get("color_name") or "").strip()

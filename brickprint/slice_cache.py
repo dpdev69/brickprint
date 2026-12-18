@@ -4,9 +4,9 @@ Stdlib-only (no numpy import) so both ``brickprint`` (``plate_check``,
 ``verify``) and ``bambu-oracle`` can share cached per-plate G-code and slicing
 warnings across builds without redundant Bambu Studio CLI runs.
 
-On-disk layout (``SCHEMA_VERSION = 1``)::
+On-disk layout (``SCHEMA_VERSION = 2``)::
 
-    <root>/v1/<key[:2]>/<key>/
+    <root>/v2/<key[:2]>/<key>/
         plate.gcode   # written atomically first (only when rc == 0 & size > 0)
         meta.json     # written atomically last; mtime updated on hit (LRU)
 
@@ -37,7 +37,7 @@ import zipfile
 from functools import lru_cache
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 ENV_CACHE_DIR = "BAMBU_GCODE_CACHE_DIR"
 ENV_MAX_GB = "BAMBU_GCODE_CACHE_MAX_GB"
 ENV_MAX_DAYS = "BAMBU_GCODE_CACHE_MAX_DAYS"
@@ -65,7 +65,23 @@ _IGNORE_PART_META = frozenset({
     "source_file", "source_object_id", "source_volume_id",
 })
 # Model-instance keys that are IDs/labels rather than geometry/placement.
-_IGNORE_INST_META = frozenset({"object_id", "identify_id"})
+_IGNORE_INST_META = frozenset({"object_id", "identify_id", "instance_id"})
+
+
+def build_items(root):
+    """Bambu's instance_id is the zero-based occurrence within an object."""
+    counts = {}
+    for item in root.findall("c:build/c:item", _NS):
+        oid = item.get("objectid")
+        idx = counts.get(oid, 0)
+        counts[oid] = idx + 1
+        yield (oid, idx), item
+
+
+def instance_key(mi):
+    oid = mi.find("metadata[@key='object_id']").get("value")
+    idx = mi.find("metadata[@key='instance_id']")
+    return oid, int(idx.get("value", "0")) if idx is not None else 0
 
 
 def default_dir(cfg: dict | None = None) -> Path:
@@ -304,13 +320,7 @@ def plate_keys(
             custom_gcode_sha = hashlib.sha256(z.read("Metadata/custom_gcode_per_layer.xml")).hexdigest()
 
         model_root = ET.fromstring(z.read("3D/3dmodel.model"))
-        build_items: dict[str, list[float]] = {}
-        build_seq: dict[str, str] = {}
-        for seq_idx, it in enumerate(model_root.findall("c:build/c:item", _NS), 1):
-            oid = it.get("objectid")
-            if oid:
-                build_items[oid] = _parse_transform(it.get("transform"))
-                build_seq[oid] = str(seq_idx)
+        items = {key: (str(seq), it) for seq, (key, it) in enumerate(build_items(model_root), 1)}
 
         res_comps: dict[str, list[tuple[str, str, list[float]]]] = {}
         inline_hashes: dict[str, str] = {}
@@ -373,7 +383,8 @@ def plate_keys(
                     for m in mi.findall("metadata")
                     if m.get("key") and m.get("key") not in _IGNORE_INST_META
                 )
-                item_tr = _norm_transform(build_items.get(oid, _parse_transform(None)), ox, oy)
+                seq, item = items[instance_key(mi)]
+                item_tr = _norm_transform(_parse_transform(item.get("transform")), ox, oy)
                 comp_sig = []
                 if oid in res_comps:
                     for cpath, cid, ctr in res_comps[oid]:
@@ -383,8 +394,9 @@ def plate_keys(
                 instances.append({
                     "imeta": imeta,
                     "item_tr": item_tr,
+                    "printable": item.get("printable", "1"),
                     "obj": obj_settings.get(oid, {"meta": [], "parts": []}),
-                    "ranges": layer_ranges.get(build_seq.get(oid, ""), []),
+                    "ranges": layer_ranges.get(seq, []),
                     "comps": comp_sig,
                 })
             # Canonical sort so instance serialization order doesn't defeat hits
@@ -645,7 +657,8 @@ def filter_plates_3mf(
         new_n = len(keep_ordered)
         new_to_orig: dict[int, int] = {}
         kept_oids: set[str] = set()
-        oid_delta: dict[str, tuple[float, float]] = {}
+        deltas = {}
+        kept_instances = {}
 
         # Remove dropped plates and renumber kept plates 1..K
         for pl in list(all_plates):
@@ -672,7 +685,9 @@ def filter_plates_3mf(
                 if oid_el is not None and oid_el.get("value"):
                     oid = oid_el.get("value")
                     kept_oids.add(oid)
-                    oid_delta[oid] = (dx, dy)
+                    key = instance_key(mi)
+                    deltas[key] = (dx, dy)
+                    kept_instances[key] = mi
             ms_root.insert(insert_idx, pl)
             insert_idx += 1
 
@@ -680,18 +695,13 @@ def filter_plates_3mf(
             if obj.get("id") not in kept_oids:
                 ms_root.remove(obj)
 
-        if assemble_el is not None:
-            for ai in list(assemble_el.findall("assemble_item")):
-                oid = ai.get("object_id")
-                if oid not in kept_oids:
-                    assemble_el.remove(ai)
-                elif ai.get("instance_id") is not None and ai.get("transform"):
-                    dx, dy = oid_delta.get(oid, (0.0, 0.0))
-                    if dx or dy:
-                        tr = _parse_transform(ai.get("transform"))
-                        tr[9] += dx
-                        tr[10] += dy
-                        ai.set("transform", _fmt_transform(tr))
+        def shift(item, key):
+            dx, dy = deltas[key]
+            if dx or dy:
+                tr = _parse_transform(item.get("transform"))
+                tr[9] += dx
+                tr[10] += dy
+                item.set("transform", _fmt_transform(tr))
 
         # Filter 3D/3dmodel.model and shift kept build items to their new plate origin
         model_root = ET.fromstring(zin.read("3D/3dmodel.model"))
@@ -708,21 +718,32 @@ def filter_plates_3mf(
                             kept_model_files.add(cpath)
         build = model_root.find("c:build", _NS)
         seq_map: dict[str, str] = {}
+        remapped = {}
+        counts = {}
         if build is not None:
             new_seq = 0
-            for old_seq, it in enumerate(list(build.findall("c:item", _NS)), 1):
-                oid = it.get("objectid")
-                if oid not in kept_oids:
+            for old_seq, (key, it) in enumerate(build_items(model_root), 1):
+                if key not in kept_instances:
                     build.remove(it)
                 else:
                     new_seq += 1
                     seq_map[str(old_seq)] = str(new_seq)
-                    dx, dy = oid_delta.get(oid, (0.0, 0.0))
-                    if dx or dy:
-                        tr = _parse_transform(it.get("transform"))
-                        tr[9] += dx
-                        tr[10] += dy
-                        it.set("transform", _fmt_transform(tr))
+                    shift(it, key)
+                    oid = key[0]
+                    remapped[key] = str(counts.get(oid, 0))
+                    counts[oid] = counts.get(oid, 0) + 1
+                    idx = kept_instances[key].find("metadata[@key='instance_id']")
+                    if idx is not None:
+                        idx.set("value", remapped[key])
+        if assemble_el is not None:
+            for ai in assemble_el.findall("assemble_item"):
+                key = ai.get("object_id"), int(ai.get("instance_id", "0"))
+                if key not in remapped:
+                    assemble_el.remove(ai)
+                else:
+                    ai.set("instance_id", remapped[key])
+                    if ai.get("transform"):
+                        shift(ai, key)
 
         # Slice per-plate wipe_tower_x / wipe_tower_y if present
         ps_out = dict(ps)

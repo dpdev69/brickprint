@@ -13,8 +13,8 @@ seagull/build_bridges_v8.py; variant 8 of the v7 one-print ceiling test):
 3. RIBS     0.8 mm ribs across the cavity, only where a free strand span
             exceeds 7 mm, 0.24 mm deep below the ceiling, never over a stud.
 
-Needs thick_bridges=1 in the process profile and one Bambu object per part
-(height ranges are per object).  Pure Python on vertex/triangle lists; the
+PETG v8 uses thick_bridges=0 and object-specific height ranges for the
+ceiling bands. Pure Python on vertex/triangle lists. The
 public entry point is :func:`plan`.
 """
 from __future__ import annotations

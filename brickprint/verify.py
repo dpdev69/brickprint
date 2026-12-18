@@ -22,7 +22,6 @@ another project, e.g. the hand-built seagull v4.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -39,14 +38,11 @@ import numpy as np
 
 from . import features, gcode, slice_cache
 from .settings import norm
+from .threemf import object_setting_errors
+from .project import _apply, models_sha as models_sha, read_project
 
-NS = {"c": "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"}
-P_NS = "{http://schemas.microsoft.com/3dmanufacturing/production/2015/06}"
 SUPPORT_FEATS = ("Support", "Support interface", "Support transition")
 ANALYSE_FEATURES = frozenset({"Outer wall", "Bridge", *SUPPORT_FEATS})
-_OBJ_ID_ATTR_RE = re.compile(rb'\bid="([^"]+)"')
-_VERTEX_RE = re.compile(rb'<vertex\s+x="([^"]+)"\s+y="([^"]+)"\s+z="([^"]+)"')
-_TRIANGLE_RE = re.compile(rb'<triangle\s+v1="([^"]+)"\s+v2="([^"]+)"\s+v3="([^"]+)"')
 STUD_RANGE = (4.3, 5.4)
 CAVITY_Z = 1.0
 STUD_DEPTH = 0.8
@@ -110,140 +106,9 @@ ALWAYS_CHECK = ("xy_contour_compensation", "xy_hole_compensation", "layer_height
 # 3MF reading
 # ---------------------------------------------------------------------------
 
-def _tr(s: str) -> np.ndarray:
-    v = [float(x) for x in s.split()]
-    return np.array(v).reshape(4, 3)
-
-
-def _apply(M: np.ndarray, V: np.ndarray) -> np.ndarray:
-    return V @ M[:3, :3] + M[3]
-
-
-def _compose(inner: np.ndarray, outer: np.ndarray) -> np.ndarray:
-    R = inner[:3, :3] @ outer[:3, :3]
-    t = inner[3] @ outer[:3, :3] + outer[3]
-    return np.vstack([R, t])
-
-
-def _parse_object_model(name: str, raw: bytes, meshes: dict) -> None:
-    """Fast regex + ``np.fromiter`` mesh parser for ``3D/Objects/*.model``,
-    falling back to ElementTree if attributes appear in non-standard order."""
-    parsed = False
-    pos = 0
-    while True:
-        start = raw.find(b"<object", pos)
-        if start < 0:
-            break
-        gt = raw.find(b">", start)
-        if gt < 0:
-            break
-        end = raw.find(b"</object>", gt)
-        if end < 0:
-            break
-        attrs = raw[start + 7:gt]
-        body = raw[gt + 1:end]
-        pos = end + 9
-        im = _OBJ_ID_ATTR_RE.search(attrs)
-        if not im:
-            continue
-        oid = im.group(1).decode("utf-8", errors="replace")
-        vs = _VERTEX_RE.findall(body)
-        if not vs:
-            continue
-        ts = _TRIANGLE_RE.findall(body)
-        V = np.fromiter((float(c) for row in vs for c in row), dtype=np.float64,
-                        count=len(vs) * 3).reshape(-1, 3)
-        T = np.fromiter((int(c) for row in ts for c in row), dtype=np.int64,
-                        count=len(ts) * 3).reshape(-1, 3) if ts else np.empty((0, 3), dtype=np.int64)
-        meshes[("/" + name, oid)] = (V, T)
-        parsed = True
-    if not parsed and b"<vertex" in raw:
-        root = ET.fromstring(raw)
-        for obj in root.findall(".//c:object", NS):
-            vs = obj.findall(".//c:vertex", NS)
-            if not vs:
-                continue
-            V = np.array([[float(v.get("x")), float(v.get("y")), float(v.get("z"))] for v in vs])
-            T = np.array([[int(t.get("v1")), int(t.get("v2")), int(t.get("v3"))]
-                          for t in obj.findall(".//c:triangle", NS)])
-            meshes[("/" + name, obj.get("id"))] = (V, T)
-
-
-def read_project(path: Path) -> dict:
-    with zipfile.ZipFile(path) as z:
-        names = z.namelist()
-        meshes = {}
-        sha = hashlib.sha1()
-        model_3d_raw: bytes | None = None
-        for name in sorted(names):
-            if not name.startswith("3D/"):
-                continue
-            data = z.read(name)
-            sha.update(data)
-            if name == "3D/3dmodel.model":
-                model_3d_raw = data
-            elif name.startswith("3D/Objects/") and name.endswith(".model"):
-                _parse_object_model(name, data, meshes)
-        root = ET.fromstring(model_3d_raw if model_3d_raw is not None else z.read("3D/3dmodel.model"))
-        comps, items = {}, {}
-        for obj in root.findall("c:resources/c:object", NS):
-            cl = []
-            for c in obj.findall(".//c:component", NS):
-                cl.append(((c.get(P_NS + "path") or "").replace("//", "/"), c.get("objectid"),
-                           _tr(c.get("transform") or "1 0 0 0 1 0 0 0 1 0 0 0")))
-            comps[obj.get("id")] = cl
-        for it in root.findall("c:build/c:item", NS):
-            items[it.get("objectid")] = _tr(it.get("transform") or "1 0 0 0 1 0 0 0 1 0 0 0")
-        ms = ET.fromstring(z.read("Metadata/model_settings.config"))
-        objmeta, subtypes, pnames = {}, {}, {}
-        for o in ms.findall("object"):
-            oid = o.get("id")
-            objmeta[oid] = {m.get("key"): m.get("value") for m in o.findall("metadata") if m.get("key")}
-            part_els = o.findall("part")
-            subtypes[oid] = [p.get("subtype", "normal_part") for p in part_els]
-            nm = []
-            for p in part_els:
-                el = p.find("metadata[@key='name']")
-                nm.append(el.get("value") if el is not None else "")
-            pnames[oid] = nm
-        plates = []
-        id_tr = _tr("1 0 0 0 1 0 0 0 1 0 0 0")
-        for pl in ms.findall("plate"):
-            pid = int(pl.find("metadata[@key='plater_id']").get("value"))
-            pname = pl.find("metadata[@key='plater_name']").get("value")
-            objs = []
-            for mi in pl.findall("model_instance"):
-                oid = mi.find("metadata[@key='object_id']").get("value")
-                ident = int(mi.find("metadata[@key='identify_id']").get("value"))
-                st = subtypes.get(oid) or []
-                nm = pnames.get(oid) or []
-                parts = []
-                item_tr = items.get(oid, id_tr)
-                for k, (mpath, mid, M) in enumerate(comps.get(oid, [])):
-                    sub = st[k] if k < len(st) else "normal_part"
-                    W = _compose(M, item_tr)
-                    parts.append({"mesh": (mpath, mid), "M": W, "subtype": sub,
-                                  "rib": (nm[k] if k < len(nm) else "").endswith(" ceiling rib")})
-                objs.append({"oid": oid, "ident": ident, "meta": objmeta.get(oid, {}), "parts": parts})
-            plates.append({"id": pid, "name": pname, "objects": objs})
-        settings = json.loads(z.read("Metadata/project_settings.config"))
-        has_thumbs = any(n.startswith("Metadata/plate_") and n.endswith(".png") for n in names)
-    return {"path": str(path), "settings": settings, "meshes": meshes, "plates": plates,
-            "thumbnails": has_thumbs, "models_sha": sha.hexdigest()}
-
-
 def signature(V: np.ndarray, T: np.ndarray) -> str:
     ext = V.max(axis=0) - V.min(axis=0)
     return f"v{len(V)}t{len(T)}:" + "x".join(f"{e:.2f}" for e in ext)
-
-
-def models_sha(path: Path) -> str:
-    sha = hashlib.sha1()
-    with zipfile.ZipFile(path) as z:
-        for n in sorted(z.namelist()):
-            if n.startswith("3D/"):
-                sha.update(z.read(n))
-    return sha.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -355,6 +220,12 @@ def slice_project(bambu: str, src: Path, outdir: Path, plate: int = 0, timeout: 
             rc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
         rc = -1
+    result_file = outdir / "result.json"
+    if rc == 0 and result_file.is_file():
+        try:
+            rc = int(json.loads(result_file.read_text()).get("return_code", 0))
+        except (ValueError, TypeError, AttributeError, OSError):
+            rc = -1
     text = log.read_text(errors="replace")
     # Merge any result.json / plate_*.json warning_message entries (which may
     # hold fuller text than the log line) into normalized log-format lines so
@@ -411,6 +282,16 @@ def _can_filter_3mf(path: Path) -> bool:
         return False
 
 
+def _check_outputs(ids, files, failed):
+    """An exit code alone cannot confirm a slice, including a supports-off run."""
+    for pid in ids:
+        if pid not in failed:
+            path = files.get(pid)
+            if not path or not path.is_file() or not path.stat().st_size:
+                failed[pid] = "no G-code produced"
+    return failed
+
+
 def slice_plates(bambu: str, src: Path, outdir: Path, ids: list[int], log=print,
                  timeout: int = 3600, workers: int | None = None) -> tuple[dict, str, dict]:
     """Slice ``ids`` of a project.  The Bambu CLI stops at the first plate it
@@ -419,22 +300,26 @@ def slice_plates(bambu: str, src: Path, outdir: Path, ids: list[int], log=print,
     together with ``--slice 0`` (falling back to bounded concurrent single-plate
     runs if filtering is unavailable).  Returns ({pid: gcode path}, combined log
     text, {pid: error} for plates that do not slice even alone)."""
+    if outdir.is_dir() and any(outdir.iterdir()):
+        outdir = Path(tempfile.mkdtemp(dir=outdir, prefix="slice_"))
     rc, text = slice_project(bambu, src, outdir, ids[0] if len(ids) == 1 else 0, timeout)
     g = {pid: outdir / f"plate_{pid}.gcode" for pid in ids}
     failed: dict[int, str] = {}
     if rc == 0:
-        return g, text, failed
+        return g, text, _check_outputs(ids, g, failed)
     # the plate that stopped the run may still have left (unusable) G-code
     for m in re.finditer(r"plate (\d+): found (?:slicing result conflict|gcode unprintable)", text):
         if int(m.group(1)) in g:
             failed[int(m.group(1))] = _slice_error(text, rc, outdir / "log.txt")
+    # A crash/timeout can leave a plausible but incomplete G-code file.
+    # Only a known plate-local failure allows recovery of the other plates.
+    if not failed or rc < 0:
+        failed = dict.fromkeys(ids, _slice_error(text, rc, outdir / "log.txt"))
     missing = [pid for pid in ids if not g[pid].is_file() and pid not in failed]
-    if len(ids) == 1 and not failed:
-        failed[ids[0]] = _slice_error(text, rc, outdir / "log.txt")
     for pid in failed:
         g[pid] = outdir / f"plate_{pid}.unusable"   # never analysed
     if len(ids) == 1 or not missing:
-        return g, text, failed
+        return g, text, _check_outputs(ids, g, failed)
 
     texts = [text]
     # Batch retry via filtered mini-3MF (--slice 0): avoids paying O(missing)
@@ -467,7 +352,10 @@ def slice_plates(bambu: str, src: Path, outdir: Path, ids: list[int], log=print,
                         failed[orig_pid] = _slice_error(remapped_log, rc_b, d / "log.txt")
                         g[orig_pid] = outdir / f"plate_{orig_pid}.unusable"
                         batch_failed.add(orig_pid)
-            progressed = bool(batch_failed)
+                if not batch_failed or rc_b < 0:
+                    # Retry all unresolved plates independently. No partial
+                    # output from an unidentified batch failure is trusted.
+                    break
             still_missing = []
             for new_pid, orig_pid in new_to_orig.items():
                 if orig_pid in batch_failed:
@@ -475,21 +363,14 @@ def slice_plates(bambu: str, src: Path, outdir: Path, ids: list[int], log=print,
                 gp = d / f"plate_{new_pid}.gcode"
                 if gp.is_file():
                     g[orig_pid] = gp
-                    progressed = True
                 else:
                     still_missing.append(orig_pid)
             missing = still_missing
             if rc_b == 0 or not missing:
                 break
-            if not progressed:
-                # Failed on the first remaining plate without a standard conflict line
-                # (e.g. empty layer): mark it failed and keep batching the rest.
-                first_pid = missing.pop(0)
-                failed[first_pid] = _slice_error(remapped_log, rc_b, d / "log.txt")
-                g[first_pid] = outdir / f"plate_{first_pid}.unusable"
 
     if not missing:
-        return g, "\n".join(texts), failed
+        return g, "\n".join(texts), _check_outputs(ids, g, failed)
 
     log(f"verify: slicing {len(missing)} remaining plate(s) individually ...")
 
@@ -510,7 +391,7 @@ def slice_plates(bambu: str, src: Path, outdir: Path, ids: list[int], log=print,
             g[pid] = d / f"plate_{pid}.gcode"
         else:
             failed[pid] = _slice_error(t1, rc1, d / "log.txt")
-    return g, "\n".join(texts), failed
+    return g, "\n".join(texts), _check_outputs(ids, g, failed)
 
 
 def _needs_supports_off_copy(src: Path) -> bool:
@@ -670,6 +551,8 @@ def _instances(proj: dict, plate: dict, sig_cache: dict | None = None) -> list[d
     """Part instances of a plate with world mesh, signature, body hull."""
     out = []
     for obj in plate["objects"]:
+        if not obj.get("printable", True):
+            continue
         for p in obj["parts"]:
             mkey = p["mesh"]
             V, T = proj["meshes"][mkey]
@@ -982,6 +865,30 @@ def _sibling_report(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _required_support_settings(proj, report):
+    """Recover intended brims and fit overrides from pre-audit build reports."""
+    if not report:
+        return {}
+    if "expected_support_settings" in report:
+        return report["expected_support_settings"]
+    meta = (report.get("features") or {}).get("object_meta") or {}
+    if not meta:
+        return {}
+    expected = {}
+    for plate in proj["plates"]:
+        for obj in plate["objects"]:
+            if obj["meta"].get("enable_support") != "1":
+                continue
+            for part in obj["parts"]:
+                if part["subtype"] != "normal_part" or part["rib"]:
+                    continue
+                key = part["name"].split(" #")[0] + ".dat"
+                if key in meta:
+                    group = expected.setdefault(str(plate["id"]), {})
+                    group.setdefault(obj["meta"]["name"], {}).update(meta[key])
+    return expected
+
+
 def build_is_legacy(path: Path) -> bool | None:
     """Was ``path`` built with the untouched default profile ("legacy")?
     Read from the sibling build report: only profile builds get a
@@ -1125,24 +1032,40 @@ def run(path: Path, bambu: str, plates: list[int] | None = None, reference: Path
     work.mkdir(parents=True, exist_ok=True)
     proj = read_project(path)
     ids = plates or [p["id"] for p in proj["plates"]]
+    if not ids:
+        raise SystemExit("verify: project has no plates")
     unknown = sorted(set(ids) - {p["id"] for p in proj["plates"]})
     if unknown:
         raise SystemExit(f"verify: no plate(s) {unknown} in {path.name}")
     errors, warnings = [], []
     result = {"file": str(path), "workdir": str(work), "plates": {}}
+    if rep and "requested_parts" in rep and set(ids) == {pl["id"] for pl in proj["plates"]}:
+        requested = rep["requested_parts"]
+        if rep.get("placed_parts") != requested:
+            errors.append(f"incomplete build: {rep.get('placed_parts')} of {requested} parts placed")
+        else:
+            printable = sum(1 for pl in proj["plates"] if pl["id"] != rep.get("fit_test_plate")
+                            for obj in pl["objects"] if obj["printable"]
+                            for part in obj["parts"] if part["subtype"] == "normal_part" and not part["rib"])
+            if printable != requested:
+                errors.append(f"incomplete project: {printable} printable parts, expected {requested}")
 
     def sliced(proj_path: Path, tag: str, slice_ids: list[int] | None = None) -> tuple[dict, str, dict]:
-        return _slice_with_cache(
+        wanted = ids if slice_ids is None else slice_ids
+        files, text, failed = _slice_with_cache(
             bambu, proj_path, work / tag,
-            ids if slice_ids is None else slice_ids,
+            wanted,
             gcode_cache=gcode_cache, log=log,
         )
+        return files, text, _check_outputs(wanted, files, failed)
 
     off, off_same, fut_off, fut_ref, pool = None, False, None, None, None
     ref_proj, rids = None, []
     if reference:
         ref_proj = read_project(Path(reference))
         rids = [p["id"] for p in ref_proj["plates"]]
+        if not rids:
+            raise SystemExit("verify: reference has no plates")
 
     if float_check:
         if not _needs_supports_off_copy(path):
@@ -1190,14 +1113,17 @@ def _run_checks(path, bambu, proj, ids, reference, ref_proj, rids, tol, work, fl
         errors.append(f"plate {pid}: Bambu could not slice it: {why}")
 
     plates_by_id = {p["id"]: p for p in proj["plates"]}
+    required_settings = _required_support_settings(proj, rep)
     stud_cache: dict = {}
     sig_cache: dict = {}
     cache_lock = threading.Lock()
 
     def _check_one_plate(pid: int):
+        if pid in failed:
+            return pid, [], [], None
         g = gfiles[pid]
         if not g.is_file():
-            return pid, ([f"plate {pid}: no G-code"] if pid not in failed else []), [], None
+            return pid, [f"plate {pid}: no G-code"], [], None
         cfgb = gcode.config_block(g)
         p_errs = [f"plate {pid}: effective setting mismatch: {e}"
                   for e in check_effective(proj["settings"], cfgb)]
@@ -1205,6 +1131,8 @@ def _run_checks(path, bambu, proj, ids, reference, ref_proj, rids, tol, work, fl
             p_errs += [f"plate {pid}: intended setting not effective: {e}"
                        for e in check_expected(expected, cfgb)]
         plate = plates_by_id[pid]
+        p_errs.extend(f"plate {pid}: {msg}" for msg in object_setting_errors(
+            plate, proj["settings"], required_settings))
         an = analyse_plate(proj, plate, g) if analyse_plate is not _ORIG_ANALYSE_PLATE else \
             analyse_plate(proj, plate, g, stud_cache=stud_cache, sig_cache=sig_cache,
                           cache_lock=cache_lock)
@@ -1249,10 +1177,11 @@ def _run_checks(path, bambu, proj, ids, reference, ref_proj, rids, tol, work, fl
     if float_check:
         if off_same:
             text_off = text
-        elif fut_off is not None:
-            _, text_off, _ = fut_off.result()
         else:
-            _, text_off, _ = sliced(off, "supports_off")
+            _, text_off, off_failed = (fut_off.result() if fut_off is not None
+                                       else sliced(off, "supports_off"))
+            for pid, why in sorted(off_failed.items()):
+                errors.append(f"supports-off plate {pid}: Bambu could not slice it: {why}")
         for m in _WARN_RE.finditer(text_off):
             pid, msg = int(m.group(1)), m.group(2)
             if pid not in ids or not ("floating" in msg or "empty layer" in msg):
@@ -1278,16 +1207,19 @@ def _run_checks(path, bambu, proj, ids, reference, ref_proj, rids, tol, work, fl
     if reference:
         ref = ref_proj
         if fut_ref is not None:
-            rgfiles, _, _ = fut_ref.result()
+            rgfiles, _, ref_failed = fut_ref.result()
         else:
             log(f"verify: slicing reference {Path(reference).name} ...")
-            rgfiles, _, _ = sliced(Path(reference), "reference", rids)
+            rgfiles, _, ref_failed = sliced(Path(reference), "reference", rids)
         ref_plates_by_id = {p["id"]: p for p in ref["plates"]}
         ref_stud_cache: dict = {}
         ref_sig_cache: dict = {}
         ref_fit, ref_cfg = {}, None
         for pid in rids:
-            g = rgfiles.get(pid, work / "reference" / f"plate_{pid}.gcode")
+            if pid in ref_failed:
+                errors.append(f"reference plate {pid}: Bambu could not slice it: {ref_failed[pid]}")
+                continue
+            g = rgfiles[pid]
             if not Path(g).is_file():
                 errors.append(f"reference plate {pid}: no G-code")
                 continue

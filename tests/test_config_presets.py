@@ -275,20 +275,20 @@ def test_bad_preset_in_env_or_config(env, monkeypatch):
 def test_cli_flags_win_over_preset(env, monkeypatch, tmp_path):
     seen = {}
 
-    def fake_validate(path, bed, depth):
-        seen.update(bed=bed, depth=depth)
+    def fake_validate(path, bed, depth, height):
+        seen.update(bed=bed, depth=depth, height=height)
         return {"plate_count": 0, "components": 0, "triangles": 0, "plates": [], "bad_plates": 0}
 
     monkeypatch.setattr(threemf, "validate_project", fake_validate)
     assert cli.main(["validate", "x.3mf", "--preset", "x1c"]) == 0
-    assert seen == {"bed": 256.0, "depth": 256.0}
+    assert seen == {"bed": 256.0, "depth": 256.0, "height": 250.0}
     assert cli.main(["validate", "x.3mf", "--preset", "x1c", "--bed", "220"]) == 0
-    assert seen == {"bed": 220.0, "depth": 256.0}
+    assert seen == {"bed": 220.0, "depth": 256.0, "height": 250.0}
     env.write({"depth": 150})
     assert cli.main(["validate", "x.3mf", "--preset", "a1"]) == 0
-    assert seen == {"bed": 256.0, "depth": 150.0}
+    assert seen == {"bed": 256.0, "depth": 150.0, "height": 256.0}
     assert cli.main(["validate", "x.3mf"]) == 0
-    assert seen == {"bed": 180.0, "depth": 150.0}
+    assert seen == {"bed": 180.0, "depth": 150.0, "height": 180.0}
 
 
 def test_doctor_prints_active_preset(env, capsys, monkeypatch):

@@ -13,7 +13,7 @@ class Bin:
         self.items = []  # (part_file, x, y, w, d)
         self.insts = []  # source instance of each item (set by pack())
 
-    def insert(self, w: float, h: float, name: str) -> tuple[float, float] | None:
+    def find_position(self, w: float, h: float) -> tuple[float, float] | None:
         best = None
         for i, (fx, fy, fw, fh) in enumerate(self.free):
             if w <= fw + 1e-9 and h <= fh + 1e-9:
@@ -24,10 +24,14 @@ class Bin:
                     best = (score, i, fx, fy)
         if best is None:
             return None
-        _, i, fx, fy = best
-        self.items.append((name, fx, fy, w, h))
-        self._split((fx, fy, w, h))
-        return fx, fy
+        return best[2], best[3]
+
+    def insert(self, w: float, h: float, name: str) -> tuple[float, float] | None:
+        pos = self.find_position(w, h)
+        if pos is not None:
+            self.items.append((name, *pos, w, h))
+            self.reserve(*pos, w, h)
+        return pos
 
     def reserve(self, x: float, y: float, w: float, h: float) -> None:
         """Keep a fixed rectangle free of parts (not an item)."""
@@ -117,9 +121,8 @@ MAX_PLATES = 36  # Bambu Studio's plate grid
 # MIX_MAX_COLOURS colours per plate (the A1 mini AMS lite has 4 slots).
 MIX_FILL_MAX = 0.35
 MIX_MAX_COLOURS = 4
-# Extra clearance between colour blocks on a mixed *supports* plate: each
-# colour there is its own supported object, and tree supports of neighbouring
-# objects must not run into each other ("gcode path conflicts").
+# Separate the trees of different support objects, including same-colour
+# groups whose brims or other object settings differ.
 MIX_SUPPORT_BLOCK_GAP = 15.0
 MIX_MODES = ("auto", "off", "always")
 # Prime tower keep-out on mixed plates when the profile prints one (the stock
@@ -205,11 +208,32 @@ def pack(
         iw, ih = inflated(i)
         return (iw * ih, iw, i["part_file"])
 
-    def pack_list(color_id, insts):
+    def place(b, inst, supported):
+        """Place an inflated rectangle. Reserve extra space only between trees."""
+        iw, ih = inflated(inst)
+        trial = b
+        if supported:
+            # Each group can use the free space right up to its own pieces.
+            # Only reserve the other groups' clearance for this insertion.
+            trial = Bin(b.width, b.height)
+            trial.free = list(b.free)
+            for prev, (_, x, y, w, d) in zip(b.insts, b.items):
+                if prev.get("support_group") != inst.get("support_group"):
+                    extra = MIX_SUPPORT_BLOCK_GAP + _inst_pad(prev)
+                    trial.reserve(x - extra, y - extra, w + 2 * extra, d + 2 * extra)
+        pos = trial.find_position(iw, ih)
+        if pos is not None:
+            b.reserve(*pos, iw, ih)
+            pad = _inst_pad(inst)
+            w, d, _ = inst["size"]
+            b.items.append((inst["part_file"], pos[0] + pad, pos[1] + pad, w, d))
+            b.insts.append(inst)
+        return pos
+
+    def pack_list(color_id, insts, supported=False):
         bins: list[Bin] = []
         for inst in sorted(insts, key=size_key, reverse=True):
             w, d, _ = inst["size"]
-            pad = _inst_pad(inst)   # keep-out each side (own-object supports / brims)
             if w > usable_w + 1e-9 or d > usable_h + 1e-9:
                 oversized.append({
                     "part_file": inst["part_file"],
@@ -217,16 +241,12 @@ def pack(
                     "size": inst["size"],
                 })
                 continue
-            target = None
             for b in bins:
-                pos = b.insert(w + 2 * pad + gap, d + 2 * pad + gap, inst["part_file"])
-                if pos is not None:
-                    target = (b, pos)
+                if place(b, inst, supported) is not None:
                     break
-            if target is None:
+            else:
                 b = Bin(usable_w, usable_h)
-                pos = b.insert(w + 2 * pad + gap, d + 2 * pad + gap, inst["part_file"])
-                if pos is None:
+                if place(b, inst, supported) is None:
                     oversized.append({
                         "part_file": inst["part_file"],
                         "color_id": color_id,
@@ -234,11 +254,6 @@ def pack(
                     })
                     continue
                 bins.append(b)
-                target = (b, pos)
-            b, (x, y) = target
-            # store the true size, not the gap-inflated one
-            b.items[-1] = (inst["part_file"], x + pad, y + pad, w, d)
-            b.insts.append(inst)
         return [b for b in bins if b.items]
 
     groups = []  # [color_id, normal_bins, support_bins]
@@ -246,7 +261,7 @@ def pack(
         normal = [i for i in by_color[color_id] if not i.get("needs_support")]
         sup = [i for i in by_color[color_id] if i.get("needs_support")]
         nb = pack_list(color_id, normal)
-        sb = pack_list(color_id, sup)
+        sb = pack_list(color_id, sup, supported=True)
         for b in nb:
             b.support = ""
         for b in sb:
@@ -282,7 +297,7 @@ def pack(
             bw = 0.0
             bh = 0.0
             for inst, iw, ih in infl:
-                pos = b.insert(iw, ih, inst["part_file"])
+                pos = place(b, inst, inst.get("needs_support"))
                 if pos is None:
                     break
                 layout.append((inst, pos[0], pos[1]))
@@ -369,24 +384,16 @@ def pack(
         # Only fold support instances still on this colour's unmixed support bins
         rem_sup = [inst for b in sb for inst in b.insts]
         target = nb[-1]
-        free, items, b_insts = list(target.free), list(target.items), list(target.insts)
-        ok = True
-        for inst in sorted(rem_sup, key=size_key, reverse=True):
-            w, d, _ = inst["size"]
-            pad = _inst_pad(inst)
-            pos = target.insert(w + 2 * pad + gap, d + 2 * pad + gap, inst["part_file"])
-            if pos is None:
-                ok = False
-                break
-            target.items[-1] = (inst["part_file"], pos[0] + pad, pos[1] + pad, w, d)
-            target.insts.append(inst)
-        if not ok:
-            target.free, target.items, target.insts = free, items, b_insts
+        # The normal parts will also become tree-supported when folded.
+        # Repack the entire bin using the same clearance as a support plate.
+        folded = pack_list(color_id, target.insts + rem_sup, supported=True)
+        if len(folded) != 1:
             print(f"WARNING: support parts of colour {color_id} do not fit on its last plate; "
                   "kept on their own plate(s)")
             g[1], g[2] = nb + sb, []
             continue
-        target.support = "folded"
+        nb[-1] = folded[0]
+        nb[-1].support = "folded"
         print(f"folded {len(rem_sup)} support part(s) of colour {color_id} into its last normal "
               f"plate (plate limit {max_plates}); supports enabled on that plate")
         g[2] = []

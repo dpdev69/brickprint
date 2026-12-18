@@ -282,6 +282,7 @@ class Composer:
                 k, v = spec.split("=", 1)
                 if k.strip().lower().lstrip("#") in keys:
                     chosen = v.strip()
+                    bare = False
                     self._used_specs.add(spec)
             elif chosen is None:
                 chosen = spec.strip()

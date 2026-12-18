@@ -61,11 +61,13 @@ important: LDView's default seam setting shrinks every part by 0.1 mm per side.
 Meshes are cached as compressed `.npz` under:
 
 ```
-~/Library/Caches/brickprint/meshes/<hash of ldraw dir + LDVIEW_GEOMETRY/BASELINE/FALLBACK>/<part>.npz
+~/Library/Caches/brickprint/meshes/<geometry revision>/<part>.npz
 ```
 
-Changing any of these flag sets therefore starts a fresh cache directory; old
-directories are left in place (delete them by hand to reclaim space).
+The revision includes LDView geometry flags, the executable, the LDraw path,
+`LDConfig.ldr`, and part and primitive files under `parts/` and `p/`. The
+fingerprint uses paths, file sizes, modification times and change times.
+Updates start a fresh cache directory. Older directories remain on disk.
 
 The mesh stage (`MeshCache.prepare`, called by `build`) loads every cached
 part in the main process and sends only the cache misses (LDView export,
@@ -156,7 +158,14 @@ the real slicer on dozens of poses per set, so `build` asks Bambu Studio:
    in `_report.json` → `plate_check.moved_to_support_plates`). An empty layer
    is reported as an error. A plate Bambu cannot slice no longer hides the
    plates after it: remaining plates are still sliced and the failure is
-   reported. Cached by plate/project content.
+   reported. Only completed slice checks are cached. G-code cache schema 2
+   includes the printable flag and transform of every build instance.
+
+The build report records BOM quantities in `requested_parts`, resolved copies
+in `mapped_parts`, and exported printable inventory in `placed_parts` and
+`parts`. Extra fit-test pieces and ceiling ribs are excluded. `--strict`
+fails if pieces are missing or oversized or a requested check is unresolved.
+`--no-probe` explicitly skips the probe and leaves `floating_verified` false.
 
 The probe and the whole-project plate check always slice with supports **off**
 (a "verdict copy"; Bambu hides floating warnings when supports are on, even
@@ -215,7 +224,9 @@ The first build also spends several minutes in the emulator (cached per part).
 
 - one external `3D/Objects/plate_NN.model` per plate, containing one mesh object
   per unique part on that plate
-- root model: one object per plate with one component per part instance
+- the root model groups components by colour and object settings. Recipe 8
+  uses individual objects on regular plates and combines compatible support
+  pieces. Different trees have 15 mm clearance.
 - global object IDs: mesh IDs first, then the plate object ID (Bambu keys meshes
   by object id globally)
 - build items placed on Bambu's plate grid:

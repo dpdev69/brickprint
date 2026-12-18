@@ -29,7 +29,7 @@ brickprint profiles export porima-petg-white --to ~/Desktop/presets
 |---|---|
 | `a1mini-pla-stock` (default) | Bambu stock A1 mini 0.4 + PLA Basic + 0.20mm Standard from the checked-in snapshot. Output is byte-identical to brickprint before profiles existed. Supports go on `<Colour> supports` plates. |
 | `a1mini-petg-008-lego` | 0.08mm Extra Fine base, PETG Basic base filament, the Seagull v4 tuning: 4 walls, 6/5 shells, 50/100 mm/s walls, bridge 25 mm/s, `thick_bridges 0`, fit ±0.03, short-span bridging, outer brim, enforcer-only supports with a 0.24 mm top gap. |
-| `a1mini-petg-008-lego-v8` | **Recommended for PETG.** Adds `ceilings recipe8` + `thick_bridges 1`, `brim_type no_brim` globally with `small-contact` per-object brims (<20 mm²), lighter enforcer supports (`support_top_z_distance 0.32`, 2 interface layers @ 0.5 mm), and per-part `59900` hole compensation `-0.08` (see Cleanup section below). |
+| `a1mini-petg-008-lego-v8` | **Recommended for PETG.** Uses `ceilings recipe8`, `thick_bridges 0`, gyroid infill and 0.1 mm elephant-foot compensation. Tree and enforcer supports share a 0.24 mm top gap and 3 interface layers at 0.35 mm spacing. Brims are selective and part 59900 gets −0.08 mm hole compensation. |
 | Porima PETG opaque/natural (5): `porima-petg-white`, `porima-petg-black`, `porima-petg-blue-ral5015`, `porima-petg-natural`, `porima-petg-silver-ral7046` | 250 °C nozzle, 80 °C textured PEI bed, fan 20–30 %, overhang fan 100 %, flow 1.00, max 9 mm³/s. Manufacturer data: nozzle 240–260 °C, bed 60–80 °C, fan 100 %, drying 2–4 h at 30–40 °C (retraction, density, shrink, flow unpublished). |
 | Porima PETG neon/transparent (4): `porima-petg-neon-orange`, `porima-petg-transparent-neon-green`, `porima-petg-transparent-night-blue`, `porima-petg-transparent-wine-red` | 255 °C nozzle, 80 °C textured PEI bed, fan 20–30 %, overhang fan 100 %, flow 1.01, max 7 mm³/s. Same published Porima temperature/drying ranges. |
 
@@ -57,7 +57,7 @@ How the settings are written (`brickprint/settings.py`):
 
 `--set KEY=VALUE` adds any process key through the same rules. Value kinds are checked against the stock value (whole number, number, percent); enums and free strings are not.
 
-`--support-set KEY=VALUE` (repeatable) adds a per-object key only to objects with their own tree supports (supports plates, auto-supported fit-test pieces); a profile can supply defaults in `"supports": {"object_settings": {...}}`, the CLI wins per key. Example: `support_top_z_distance=0.64` — with `thick_bridges=1` the first line over a tree-support interface is a 0.4 mm strand, so the global 0.32 leaves almost no air (PETG fuses); 0.64 gives the 0.32 mm real gap enforcer supports get (G-code measured on Enzo plate 12; not yet print-confirmed). The base keys `enable_support`, `support_type`, `bridge_no_support` cannot be overridden.
+`--support-set KEY=VALUE` applies only to objects with their own tree supports, including auto-supported fit-test pieces. Repeating the option overrides individual keys from the profile’s `supports.object_settings`. PETG v8 already sets `support_top_z_distance=0.24` globally. Leave it unchanged to keep the same gap above both kinds of support. The keys `enable_support`, `support_type` and `bridge_no_support` are reserved.
 
 ## Fit (clutch)
 
@@ -166,8 +166,8 @@ spans on 4×2 wedge plates). `--bridging short-span` (PETG profile) fixes this:
 - The global `bridge_angle` is 180 (lines along X).
 - A part whose ceiling is X-long, and longer than one stud pitch, gets a
   per-part `bridge_angle=90` (the 3794a jumper in the Seagull).
-- Without the ceiling recipe, `thick_bridges` stays 0: the stud height equals
-  the socket depth (1.6 mm), so a thick strand stops plates seating.
+- Keep `thick_bridges` at 0. Recipe 8 uses local height ranges to strengthen
+  socket bridges while retaining the support gap elsewhere.
 
 ## Socket ceilings (`--ceilings recipe8`)
 
@@ -183,16 +183,16 @@ Seagull v7 ceiling test; module `ceilings.py`) fixes this per part:
 2. **Bands.** Per bridged ceiling, two height ranges in
    `Metadata/layer_config_ranges.xml`: the bridge layer at 0.24 mm with
    `wall_loops 2` (strand ends land on the wall tops) and a second 0.24 mm
-   layer. With `thick_bridges 1` the strand is about 0.4 mm round and its
-   bottom sits about 0.34 mm above a 1.7 mm stud. A band is refused where it
+   layer. These bands work with `thick_bridges 0`. A band is refused where it
    would touch a fit surface (studs, the 0-1.8 mm socket walls, curved bores);
    slopes get the 2-loop band only, at 0.08 mm.
 3. **Ribs.** Where the longest free strand exceeds 7 mm (2x2 plate, wedge
    plates), a 0.8 mm rib across the strands, 0.24 mm deep below the ceiling,
    on a stud-free grid line. Worst span 12.4-13.5 mm becomes 6.0-6.7 mm.
 
-Consequences: one Bambu object per part instance (height ranges are per
-object), so parts with support enforcers get a packing keep-out; otherwise
+On regular plates each part instance has its own height ranges. Support
+plates combine compatible pieces and merge their height ranges. The packer
+reserves space around enforcers and between separate trees because
 Bambu rejects the plate with "gcode path conflicts". The floating check does
 not see that conflict (it slices a supports-off copy), so build with
 `--verify`. Parts whose body is not centred in their bounding box (one-sided
@@ -232,6 +232,9 @@ brickprint verify FILE.3mf [--plates 1,3] [--reference REF.3mf] [--tol 0.01] [--
    instead of adding a socket blocker that would remove the needed support.
    First-layer support (`z <= 0.25 mm`) is treated as a base/brim and ignored;
    an intrusion that continues upward is still caught at the next layers.
+   A clear result cannot predict PETG bonding to a support interface or show
+   whether a support can be removed through a side opening. Test a single
+   part in the intended orientation before printing a batch.
    (The old rule, "inside the
    first-layer hull", also hit legitimate support between the studs of
    upside-down bricks, e.g. 30137 and 2654a.)
@@ -281,21 +284,19 @@ FILE --profile a1mini-petg-008-lego-v8 --fit 0.03` on the re-saved file.
 
 ## Cleanup: brim and per-part settings (`a1mini-petg-008-lego-v8`)
 
-After the full Seagull print the brim and support cleanup was the main
-complaint (one 3 mm brim per object, about 30 objects on a plate). The profile
-now carries two blocks, both applied as per-object settings (they need the
-one-object-per-part layout of `ceilings recipe8`):
+The global `brim_type` is `no_brim`. The current profile applies a 3 mm outer
+brim with a 0.2 mm gap when either condition holds.
 
-- `"brim": {"mode": "small-contact", "contact_mm2": 20, "width_mm": 3,
-  "gap_mm": 0.2}` with `brim_type no_brim` globally: only parts with less than
-  20 mm2 of bed contact get a brim (the 59900 cone in the Seagull).
-- `"part_settings": {"59900": {"xy_hole_compensation": "-0.08"}}`: per-part
-  process keys by LDraw part name. The cone's round socket was loose at -0.03;
-  -0.08 takes it from 4.72 to 4.62 mm in the sliced toolpaths.
+- Bed contact is below 20 mm².
+- The part is at least 15 mm tall and its height divided by the equivalent
+  contact diameter is at least 2.5.
 
-Supports under side studs are unchanged in placement but lighter:
-`support_top_z_distance 0.32`, 2 interface layers at 0.5 mm spacing.
+Part 59900 also uses `xy_hole_compensation=-0.08` to tighten its round socket.
+On support plates, pieces sharing a Bambu object must have identical overrides.
+The build records the intended settings in `expected_support_settings` and
+checks the exported 3MF. Keep the sibling build report beside the project so
+`verify` can repeat the check after a re-save.
 
-All three were confirmed on a printed test plate (wedge 4x2, 2x2 plates, 4733,
-cone) on 2026-11-11. Long thin plates are still the parts to watch for corner
-lift without a brim on larger sets.
+Both support modes use a 0.24 mm top gap, three top interface layers and
+0.35 mm interface spacing. The earlier Seagull print trials used a different
+support gap. The current gap was checked in G-code.

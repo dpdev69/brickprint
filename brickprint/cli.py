@@ -88,14 +88,17 @@ def cmd_profiles(args):
 
 def cmd_validate(args):
     cfg = config.load_config(preset=getattr(args, "preset", None))
-    stats = threemf.validate_project(Path(args.file), float(args.bed or cfg["bed"]), float(args.depth or cfg["depth"]))
+    stats = threemf.validate_project(Path(args.file), float(args.bed or cfg["bed"]),
+                                     float(args.depth or cfg["depth"]), config.PRESETS[cfg["preset"]]["height"])
     print(f"plates {stats['plate_count']}  components {stats['components']}  triangles {stats['triangles']}")
     for p in stats["plates"]:
         print(
-            f"{p['id']:2d} {p['name']:28s} parts={p['components']:3d} "
+            f"{p['id']:2d} {p['name']:28s} parts={p.get('parts', p['components']):3d} "
             f"{p['size'][0]:6.1f} x {p['size'][1]:6.1f} x {p['size'][2]:5.1f} "
             f"{'OK' if p['ok'] else 'BAD'}"
         )
+        for issue in p.get("errors", ()):
+            print(f"   {issue}")
     if args.slice:
         print("use `brickprint verify FILE` to slice and check the project.")
     return 0 if stats["bad_plates"] == 0 else 1
@@ -126,7 +129,7 @@ def _tuning_args(p, fit: bool = True) -> None:
     g.add_argument("--ceilings", choices=["recipe8", "off"],
                    help="recipe8: plate sockets raised to 2.2 mm, thick anchored ceiling "
                         "bridges (two 0.24 mm layers, 2 wall loops on the bridge layer) and "
-                        "span-cutting ribs; one object per part; needs thick_bridges=1; "
+                        "span-cutting ribs; the current PETG v8 profile uses thick_bridges=0; "
                         "default from the profile")
     g.add_argument("--bridging", choices=["short-span", "stock"],
                    help="short-span: per-part bridge angle across the short side of cavity "
@@ -137,7 +140,7 @@ def _tuning_args(p, fit: bool = True) -> None:
     g.add_argument("--support-set", dest="support_set", action="append", metavar="KEY=VALUE",
                    help="expert: extra per-object Bambu setting, written ONLY on objects with "
                         "their own tree supports (supports plates, auto-supported fit-test "
-                        "pieces), e.g. support_top_z_distance=0.64; overrides the profile's "
+                        "pieces), e.g. support_top_z_distance=0.24; overrides the profile's "
                         "supports.object_settings per key; repeatable")
     g.add_argument("--allow-shrink", action="store_true",
                    help="accept filament_shrink above 100%% (it scales parts DOWN)")
@@ -179,7 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-spares", action="store_true")
     p.add_argument("--include-minifigs", action="store_true")
     p.add_argument("--refresh", action="store_true")
-    p.add_argument("--strict", action="store_true", help="fail on missing LDraw parts")
+    p.add_argument("--strict", action="store_true", help="fail on missing or oversized parts and unresolved requested checks")
     p.add_argument("--bambu", action="store_true",
                    help="normalise with the Bambu Studio CLI (thumbnails); works with the GUI open")
     p.add_argument("--no-bambu", dest="bambu", action="store_false")
@@ -221,6 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
                                       "settings, stud/socket toolpaths, supports, floating")
     p.add_argument("file")
     p.add_argument("--plates", help="comma-separated plate numbers (default: all)")
+    p.add_argument("--refresh", action="store_true", help="slice again without reusing cached G-code or warnings")
     p.add_argument("--reference", help="compare settings and fit numbers with this 3MF")
     p.add_argument("--tol", type=float, default=0.01, help="fit tolerance in mm (default 0.01)")
     p.add_argument("--workdir", help="keep the sliced G-code here; the <file>_verify.json report "

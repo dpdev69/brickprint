@@ -186,7 +186,8 @@ are flagged in about 2 of 3 runs (Countach: 15068 up=-X, 63868 up=+X,
 slice every part type as built in 3 runs before packing, and move every part
 type the plate check names to the support plates. A part that is only
 flagged sometimes can still be flagged by a later `verify`: re-run `verify
---plates N`; a part that keeps floating needs `--orient` or a support plate.
+--plates N --refresh`. This repeats the actual slice without cached warnings.
+A part that keeps floating needs `--orient` or a support plate.
 
 The default profile still enables tree supports on a flagged plate as a
 whole, and those can fill sockets (`verify` reports support "enclosed by a
@@ -208,8 +209,9 @@ With no sibling `_report.json` verify cannot tell and keeps it an error.
 ## "gcode path conflicts" between two objects
 
 Tree or normal supports of one object run into a neighbouring object. Parts
-with support enforcers get a packing keep-out; support plates are one object
-(one per colour on `Mixed supports` plates, 15 mm apart; 5 mm still gave a conflict on the Countach). `verify` reports
+with support enforcers get extra space. On support plates, groups with
+different colours or object settings have separate trees with 15 mm of
+clearance. `verify` reports
 the plate and keeps checking the others.
 
 ## Mixed plate: "G-code outside of the printable area" (exit 152)

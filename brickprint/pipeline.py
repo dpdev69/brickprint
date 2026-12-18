@@ -128,6 +128,13 @@ def _orientation_warnings(meshes: dict) -> list[dict]:
     return warnings
 
 
+def _footprint(items):
+    if not items:
+        return 0.0, 0.0
+    return tuple(max(it[i] + it[i + 2] for it in items) - min(it[i] for it in items)
+                 for i in (1, 2))
+
+
 def _write_plates_csv(path: Path, plates, meshes, color_ids):
     fields = [
         "plate", "name", "colour", "color_id", "extruder", "filament_hex",
@@ -476,6 +483,17 @@ def _apply_features(cfg, meshes) -> dict:
     return out
 
 
+def _final_checks(cfg, bambu, parts, feats, vcache):
+    """Separate transient slice failures from evidence about the geometry."""
+    results = probe.check_final(cfg, bambu, parts, vcache, runs=probe.CONFIRM_RUNS)
+    for pf, verdict in results.items():
+        if not verdict.get("sliced", True):
+            reason = verdict["msg"] or "slice did not complete"
+            feats.setdefault("final_errors", {})[pf] = reason
+            print(f"ERROR: final-geometry check: {pf}: {reason}")
+    return results
+
+
 def _check_ribs(cfg, bambu, meshes, feats, vcache) -> None:
     """The probe judged the bare mesh; a ceiling rib is new geometry that can
     float on its own (70490: a rib 0.24 mm under an 11.2 mm dome ceiling,
@@ -485,13 +503,15 @@ def _check_ribs(cfg, bambu, meshes, feats, vcache) -> None:
     ribbed = {pf: {**m, "file": pf} for pf, m in meshes.items() if m.get("rib") is not None}
     if not ribbed:
         return
-    res = probe.check_final(cfg, bambu, ribbed, vcache, runs=probe.CONFIRM_RUNS)
-    suspects = [pf for pf, v in res.items() if probe.bad(v)]
+    res = _final_checks(cfg, bambu, ribbed, feats, vcache)
+    suspects = [pf for pf, v in res.items() if v.get("sliced", True) and probe.bad(v)]
     if not suspects:
         return
     bare = {pf: {k: v for k, v in ribbed[pf].items() if k != "rib"} for pf in suspects}
-    res2 = probe.check_final(cfg, bambu, bare, vcache, runs=probe.CONFIRM_RUNS)
+    res2 = _final_checks(cfg, bambu, bare, feats, vcache)
     for pf in suspects:
+        if not res2[pf].get("sliced", True):
+            continue
         cp = feats["ceiling_parts"].setdefault(pf, {})
         if not probe.bad(res2[pf]):
             meshes[pf].pop("rib", None)
@@ -520,8 +540,8 @@ def _screen_final(cfg, bambu, meshes, feats, vcache) -> None:
     todo = {pf: {**m, "file": pf} for pf, m in meshes.items() if not m["needs_support"]}
     if not todo:
         return
-    res = probe.check_final(cfg, bambu, todo, vcache, runs=probe.CONFIRM_RUNS)
-    flagged = sorted(pf for pf, v in res.items() if probe.bad(v))
+    res = _final_checks(cfg, bambu, todo, feats, vcache)
+    flagged = sorted(pf for pf, v in res.items() if v.get("sliced", True) and probe.bad(v))
     feats["final_check"] = {pf: res[pf]["msg"][:120] for pf in flagged}
     for pf in flagged:
         meshes[pf]["needs_support"] = True
@@ -791,6 +811,7 @@ def run_build(args):
                 "size": mesh["size"],
                 "count": m["quantity"],
                 "needs_support": mesh["needs_support"],
+                "support_group": threemf.support_group(mesh),
                 "pad": _object_pad(comp, mesh),
             }
             ometa = mesh.get("object_meta") or {}
@@ -810,7 +831,7 @@ def run_build(args):
             tower=tower,
         )
         if oversized:
-            print(f"WARNING: {len(oversized)} lot(s) do not fit on the {cfg['bed']:.0f} mm bed")
+            print(f"WARNING: {len(oversized)} part(s) do not fit on the {cfg['bed']:.0f} mm bed")
             for o in oversized[:20]:
                 print(f"  OVERSIZED {o['part_file']} {o['size'][0]:.1f} x {o['size'][1]:.1f} mm")
         if not plates:
@@ -828,11 +849,12 @@ def run_build(args):
                 o["auto_support"] = bool(o["metadata"])
             if len(plates) >= 36:
                 raise SystemExit("--fit-test: the project already has 36 plates")
+            test_items = [it for o in objs for it in o["items"]]
             plates.append({
                 "color_id": first["color_id"], "color_name": "Fit test", "rgb": first["rgb"],
                 "is_trans": first["is_trans"], "index": 1, "count": 1, "kind": "",
-                "support": "", "items": [it for o in objs for it in o["items"]], "objects": objs,
-                "bbox": (0, 0),
+                "support": "", "items": test_items, "objects": objs,
+                "bbox": _footprint(test_items),
             })
         _shift_plates(plates, sx, sy)
         return plates, oversized
@@ -867,6 +889,7 @@ def run_build(args):
     #    With global supports on (enforcer profile) Bambu hides floating
     #    warnings, so a supports-off verdict copy is sliced instead.
     plate_check = {"run": False}
+    unresolved = {}
     if probe_report.get("used"):
         check_path = raw_path
         if not comp.legacy:
@@ -881,6 +904,7 @@ def run_build(args):
         for rnd in range(PLATE_CHECK_ROUNDS):
             flagged = probe.plate_check(cfg, bambu, check_path)
             errs = flagged.pop("errors", {})
+            unresolved = dict(errs)
             for pid, why in sorted(errs.items()):
                 print(f"ERROR: plate check: plate {pid} ({pack.plate_name(plates[pid - 1])}) "
                       f"does not slice: {why[:200]}")
@@ -891,11 +915,13 @@ def run_build(args):
                 plate = plates[pid - 1]
                 plate_check["flagged"][str(pid)] = msg
                 if "empty layer" in msg:
+                    unresolved[pid] = msg
                     print(f"ERROR: plate {pid} ({pack.plate_name(plate)}) has an empty layer: {msg}")
                     continue
                 if plate.get("support"):
                     continue
                 if plate.get("objects"):
+                    unresolved[pid] = msg
                     print(f"WARNING: fit-test plate {pid} floats on the full plate ({msg[:60]}...)")
                     continue
                 pobjs = threemf._plate_objects(plate, pack.plate_name(plate), per_part=per_part)
@@ -919,19 +945,25 @@ def run_build(args):
                         raw_dirty = True
                         print(f"plate check: plate {pid} ({pack.plate_name(plate)}): {pf} floats "
                               f"({one[:60]}...); moving that part type to the support plates")
-            if not moved or rnd == PLATE_CHECK_ROUNDS - 1:
+            if not (moved or fixed) or rnd == PLATE_CHECK_ROUNDS - 1:
+                if moved or fixed:
+                    unresolved.update({pid: msg for pid, msg in flagged.items()
+                                       if pid in fixed or not plates[pid - 1].get("support")})
                 if moved:
                     print(f"WARNING: plate check: part types still newly flagged after "
                           f"{PLATE_CHECK_ROUNDS} rounds ({', '.join(moved)}); run verify")
                 break
             plate_check["moved_to_support_plates"] += sorted(set(moved))
-            plates, oversized = layout()
+            if moved:
+                plates, oversized = layout()
             threemf.write_project(cfg, set_info, plates, meshes, check_path,
                                   verdict=check_path != raw_path)
             if check_path == raw_path:
                 raw_written = True
                 raw_dirty = False
-        plate_check["supports_enabled"] = fixed
+        plate_check["supports_enabled"] = [pid for pid, pl in enumerate(plates, 1)
+                                            if pl.get("support") == "slice-check"]
+        plate_check["unresolved"] = unresolved
         needs_support = sorted(f for f, m in meshes.items() if m["needs_support"])
         if not raw_written or raw_dirty:
             threemf.write_project(cfg, set_info, plates, meshes, raw_path)
@@ -947,7 +979,14 @@ def run_build(args):
     if not final_from_bambu:
         shutil.copy2(raw_path, out_path)
 
-    stats = threemf.validate_project(out_path, cfg["bed"], cfg["depth"])
+    expected_objects = threemf.expected_support_settings(cfg, plates, meshes)
+    stats = threemf.validate_project(out_path, cfg["bed"], cfg["depth"],
+                                     config.PRESETS[cfg["preset"]]["height"], expected_objects)
+    requested = sum(lot["quantity"] for lot in lots)
+    mapped_count = sum(m["quantity"] for m in merged)
+    placed = sum(pl["parts"] for pl in stats["plates"] if not plates[pl["id"] - 1].get("objects"))
+    if getattr(args, "fit_test", None):
+        plates[-1]["bbox"] = stats["plates"][-1]["size"][:2]
     color_ids = [s["color_id"] for s in threemf._slots(plates)]   # extruder order
     plates_csv = out_path.with_name(out_path.stem + "_plates.csv")
     _write_plates_csv(plates_csv, plates, meshes, color_ids)
@@ -959,15 +998,22 @@ def run_build(args):
         "bom_lots": len(lots),
         "mapped_lots": len(mapped),
         "merged_lots": len(merged),
-        "parts": sum(m["quantity"] for m in merged),
+        "requested_parts": requested,
+        "mapped_parts": mapped_count,
+        "placed_parts": placed,
+        "fit_test_plate": len(plates) if getattr(args, "fit_test", None) else None,
+        "parts": placed,
         "missing_lots": len(missing),
         "missing_parts": sum(m["quantity"] for m in missing),
-        "oversized_lots": len(oversized),
+        "oversized_lots": len({(o["part_file"], o["color_id"]) for o in oversized}),
+        "oversized_parts": len(oversized),
         "colors": len(color_ids),
         "plates": stats["plate_count"],
         "components": stats["components"],
         "triangles": stats["triangles"],
         "bad_plates": stats["bad_plates"],
+        "validation_errors": {str(p["id"]): p["errors"] for p in stats["plates"] if p["errors"]},
+        "expected_support_settings": expected_objects,
         "orientation_warnings": orientation_warnings,
         "needs_support": needs_support,
         "support_plates": sum(1 for p in plates if p.get("support")),
@@ -975,8 +1021,10 @@ def run_build(args):
         "mixed_plates": sum(1 for p in plates if p.get("groups")),
         "probe": probe_report,
         "plate_check": plate_check,
-        "floating_verified": bool(probe_report.get("used"))
-                             and not probe_report.get("unverified_parts"),
+        "floating_verified": bool(probe_report.get("used")) and placed == requested
+                             and not feats.get("final_errors")
+                             and not probe_report.get("unverified_parts")
+                             and not probe_report.get("unresolved") and not unresolved,
         "bambu_normalised": final_from_bambu,
         "output": str(out_path),
         "plates_csv": str(plates_csv),
@@ -1007,7 +1055,7 @@ def run_build(args):
 
     print()
     print(f"{set_info['set_num']}  {set_info['name']}")
-    print(f"  parts     {report['parts']}  ({report['mapped_lots']} LDraw lots)")
+    print(f"  parts     {placed} placed / {mapped_count} mapped / {requested} requested")
     print(f"  colours   {report['colors']}")
     print(f"  plates    {report['plates']}  ({report['support_plates']} with supports"
           + (f", {report['mixed_plates']} mixed-colour" if report["mixed_plates"] else "") + ")")
@@ -1017,16 +1065,25 @@ def run_build(args):
     else:
         print(f"  probe     SKIPPED ({probe_report.get('skipped')}): floating detection unverified")
     print(f"  missing  {report['missing_lots']} lots / {report['missing_parts']} parts")
-    print(f"  oversized {report['oversized_lots']} lots")
+    print(f"  oversized {report['oversized_lots']} lots / {len(oversized)} parts")
     print(f"  output    {out_path}")
     print(f"  plates    {plates_csv}")
     print(f"  report    {report_path}")
-    if stats["bad_plates"]:
-        print(f"WARNING: {stats['bad_plates']} plate(s) failed the bbox check")
+    for pid, issues in report["validation_errors"].items():
+        print(f"ERROR: plate {pid}: " + "; ".join(issues))
     rc = 0 if stats["bad_plates"] == 0 else 1
+    if args.strict and (placed != requested or oversized or
+                        (args.probe and not report["floating_verified"])):
+        print("ERROR: --strict requires a complete inventory and successful requested plate checks")
+        rc = 1
     if getattr(args, "verify", False):
-        rc = max(rc, _run_verify(cfg, out_path, None, getattr(args, "reference", None),
-                                 0.01, None))
+        verify_rc = _run_verify(cfg, out_path, None, getattr(args, "reference", None),
+                                0.01, None)
+        report["verification_passed"] = verify_rc == 0
+        if verify_rc:
+            report["floating_verified"] = False
+        report_path.write_text(json.dumps(report, indent=1))
+        rc = max(rc, verify_rc)
     print(f"Done in {round(time.time() - t0, 1)}s")
     return rc
 
@@ -1058,7 +1115,7 @@ def _run_verify(cfg, path: Path, plates, reference, tol, workdir: Path | None,
     res = verify.run(Path(path), bambu, plates=plates, reference=reference, tol=tol,
                      workdir=workdir, expected=expected,
                      concurrent=probe.default_workers(cfg) > 1,
-                     gcode_cache=slice_cache.default_dir(cfg))
+                     gcode_cache=None if cfg.get("_fresh_verify") else slice_cache.default_dir(cfg))
     verify.print_summary(res)
     if report is not None:
         out = Path(report)
@@ -1074,6 +1131,7 @@ def _run_verify(cfg, path: Path, plates, reference, tol, workdir: Path | None,
 
 def run_verify(args):
     cfg = config.load_config()
+    cfg["_fresh_verify"] = getattr(args, "refresh", False)
     plates = [int(x) for x in args.plates.split(",")] if args.plates else None
     wd = Path(args.workdir) if args.workdir else None
     sweep.maybe_sweep(cfg, exclude=[str(wd) if wd else "", str(Path(args.file).resolve())])
@@ -1177,7 +1235,7 @@ def run_calibrate(args):
         plates.append({"color_id": "cal", "color_name": "Fit calibration", "rgb": colour["rgb"],
                        "is_trans": False, "index": i, "count": len(plates_objs), "kind": "",
                        "support": "", "items": [it for o in objs for it in o["items"]],
-                       "objects": objs, "bbox": (0, 0)})
+                       "objects": objs, "bbox": _footprint([o["items"][0] for o in objs])})
     _shift_plates(plates, sx, sy)
     out = Path(args.out)
     raw = out.with_name(out.stem + "_raw.3mf")

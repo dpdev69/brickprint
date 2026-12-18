@@ -52,7 +52,7 @@ import numpy as np
 
 from . import orient, repair, slice_cache, threemf
 
-PROBE_VERSION = 2           # bump when the probe project / parsing changes
+PROBE_VERSION = 3           # bump when the probe project / parsing changes
 CONFIRM_RUNS = 3            # a pose counts as clean only if clean in every run
 BATCH = 36                  # Bambu's plate grid limit per project
 MAX_PASSES = 40
@@ -177,14 +177,20 @@ def _run_batch(cfg: dict, bambu: str, jobs: list, parts: dict, workdir: Path) ->
     log_path = workdir / "log.txt"
     try:
         with open(log_path, "wb") as lf:
-            subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, timeout=TIMEOUT_S)
+            rc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, timeout=TIMEOUT_S).returncode
     except subprocess.TimeoutExpired:
-        pass
+        rc = -1
     log = log_path.read_text(errors="replace") if log_path.is_file() else ""
     warns: dict[int, list[str]] = {}
     for m in _WARN.finditer(log):
         warns.setdefault(int(m.group(1)), []).append(m.group(2).strip())
-    sliced = {int(m.group(1)) for f in os.listdir(workdir) if (m := _GCODE.search(f))}
+    sliced = {int(m.group(1)) for f in os.listdir(workdir)
+              if (m := _GCODE.search(f)) and (workdir / f).stat().st_size}
+    if rc:
+        # An empty-layer abort leaves earlier plates usable. An unexplained
+        # failure or timeout supplies no evidence of a successful slice.
+        stop = min((pid for pid, msgs in warns.items() if "empty layer" in " ".join(msgs)), default=0)
+        sliced = {pid for pid in sliced if rc > 0 and pid < stop}
     out = {}
     for pi, job in enumerate(jobs, 1):
         t = " | ".join(warns.get(pi, []))
@@ -339,7 +345,12 @@ def probe(cfg: dict, parts: dict, cache: VerdictCache, bambu: str,
     t0 = time.time()
     fp = threemf.composer(cfg).fingerprint()
     keys = {(pf, up): pose_key(p["mesh_key"], up, fp) for pf, p in parts.items() for up in UPS}
-    todo = [job for job, k in keys.items() if cache.get(job[0], k) is None]
+    runs = int(cfg.get("probe_runs") or CONFIRM_RUNS)
+    todo = []
+    for job, key in keys.items():
+        hit = cache.get(job[0], key)
+        if hit is None or (not bad(hit) and hit.get("runs", 0) < runs):
+            todo.append(job)
     stats = {"parts": len(parts), "poses": len(keys), "cached": len(keys) - len(todo),
              "probed": 0, "passes": 0, "bambu_runs": 0, "unresolved": 0, "seconds": 0.0}
     if todo:
@@ -368,7 +379,6 @@ def probe(cfg: dict, parts: dict, cache: VerdictCache, bambu: str,
         root = Path(tempfile.mkdtemp(prefix="probe_", dir=Path(cfg["cache_dir"])))
         keep = False    # an exception (interrupt, slicer crash) removes the dir
         try:
-            runs = int(cfg.get("probe_runs") or CONFIRM_RUNS)
             # one pool of ``workers`` Bambu runs for run 1 and every confirm
             # run: confirm runs share it so concurrency never exceeds
             # ``workers``; their batches fill otherwise idle workers
@@ -428,7 +438,7 @@ def probe(cfg: dict, parts: dict, cache: VerdictCache, bambu: str,
     verdicts = {}
     for pf in parts:
         vs = {up: cache.get(pf, keys[(pf, up)]) for up in UPS}
-        if all(v is not None for v in vs.values()):
+        if all(v is not None and (bad(v) or v.get("runs", 0) >= runs) for v in vs.values()):
             verdicts[pf] = vs
     stats["seconds"] = round(time.time() - t0, 1)
     stats["parts_verified"] = len(verdicts)
@@ -690,12 +700,9 @@ def plate_check(cfg: dict, bambu: str, project: Path, runs: int | None = None,
     key = f"{_project_hash(project)}:x{runs}"
     if plates:
         key += ":p" + ",".join(str(p) for p in sorted(plates))
-    if key in known:
+    if key in known and not known[key].get("errors"):
         log(f"plate check: cached ({len([k for k in known[key] if k != 'errors'])} flagged plate(s))")
-        out = {int(k): v for k, v in known[key].items() if k != "errors"}
-        if known[key].get("errors"):
-            out["errors"] = {int(k): v for k, v in known[key]["errors"].items()}
-        return out
+        return {int(k): v for k, v in known[key].items() if k != "errors"}
     root = Path(tempfile.mkdtemp(prefix="platecheck_", dir=Path(cfg["cache_dir"])))
     try:
         flagged, only_flagged, _ = _plate_check_slices(
@@ -704,8 +711,9 @@ def plate_check(cfg: dict, bambu: str, project: Path, runs: int | None = None,
     finally:
         _remove_workdir(root)
     # cached only when every run completed (an exception never gets here)
-    known[key] = {str(k): v for k, v in flagged.items()}
-    _write_json_atomic(cache_file, known)
+    if not flagged.get("errors"):
+        known[key] = {str(k): v for k, v in flagged.items()}
+        _write_json_atomic(cache_file, known)
     log(f"plate check: {runs} full slice(s), {len(only_flagged)} plate(s) flagged "
         f"[{time.time() - t0:.0f}s]")
     return flagged
@@ -751,7 +759,7 @@ def check_final(cfg: dict, bambu: str, parts: dict, cache: VerdictCache, runs: i
     out, todo = {}, []
     for n in parts:
         v = cache.get(owner[n], keys[n])
-        if v is not None and v.get("runs", 0) >= runs:
+        if v is not None and v.get("sliced") and v.get("runs", 0) >= runs:
             out[n] = v
         else:
             todo.append(n)
@@ -795,7 +803,8 @@ def check_final(cfg: dict, bambu: str, parts: dict, cache: VerdictCache, runs: i
             for pi, n in enumerate(chunks[ci], 1):
                 t = " | ".join(warns.get(pi, []))
                 res[n] = {"float": "floating regions" in t, "cant": "cantilever" in t,
-                          "empty": "empty layer" in t, "sliced": pi not in failed, "msg": t[:200]}
+                          "empty": "empty layer" in t, "sliced": pi not in failed,
+                          "msg": failed.get(pi, t)[:200]}
             return res
 
         workers = workers or default_workers(cfg)
@@ -809,9 +818,10 @@ def check_final(cfg: dict, bambu: str, parts: dict, cache: VerdictCache, runs: i
         for n, v in res.items():
             merged[n] = _merge(merged.get(n), v)
     for n, v in merged.items():
-        cache.put(owner[n], keys[n], v)
+        if v["sliced"]:
+            cache.put(owner[n], keys[n], v)
         out[n] = v
-    for f in {owner[n] for n in merged}:
+    for f in {owner[n] for n, v in merged.items() if v["sliced"]}:
         cache.save(f)
     log(f"final-geometry check: {len(todo)} part(s) x {runs} run(s), "
         f"{sum(1 for n in todo if bad(merged[n]))} floating [{time.time() - t0:.0f}s]")

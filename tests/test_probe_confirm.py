@@ -188,7 +188,7 @@ class ConfirmRunsMatchSerial(Base):
         self.assertEqual(k("u2_0.dat")["runs"], 1)
         self.assertEqual((k("u2f3_0.dat")["runs"], k("u2f3_0.dat")["float"]), (1, False))
         self.assertNotIn("u1_0.dat", verdicts)
-        self.assertIn("u2_0.dat", verdicts)
+        self.assertNotIn("u2_0.dat", verdicts)  # run 1 alone cannot confirm a clean pose
 
     def test_one_project_per_run(self):
         self.check(batch=36, workers=3)
@@ -272,6 +272,17 @@ class BalancedChunkingAndDirtySave(Base):
 
 
 class CheckFinalHygiene(Base):
+    def test_timeout_is_retried_and_never_cached_as_a_geometry_verdict(self):
+        parts = {"a.dat": {"V": V, "T": T}}
+        vc = probe.VerdictCache(self.cache / "meshes")
+        with mock.patch.object(threemf, "write_project"), \
+             mock.patch.object(verify, "slice_plates", return_value=({}, "", {1: "timeout"})) as slicer:
+            for _ in range(2):
+                v = probe.check_final(self.cfg, "bambu", parts, vc, runs=1)["a.dat"]
+                self.assertFalse(v["sliced"])
+                self.assertEqual(v["msg"], "timeout")
+            self.assertEqual(slicer.call_count, 2)
+
     def test_stem_collision_warning_join_and_gcode_cleanup(self):
         # Two parts sharing the same stem ("3001") must get distinct mesh keys,
         # multi-line warnings must be joined with " | ", and gcode deleted inside one().

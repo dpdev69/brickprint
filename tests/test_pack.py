@@ -284,6 +284,21 @@ def test_mix_tower_keepout_is_left_empty():
         assert x + w <= tx0 + EPS or y + d <= ty0 + EPS
 
 
+def test_same_colour_different_support_trees_have_clearance():
+    plates, oversized, _ = run([
+        inst("brim.dat", "1", 30.4, 20, count=4, needs_support=True, brim_width=3,
+             brim_object_gap=0.2, support_group=(("brim_type", "outer_only"),)),
+        inst("plain.dat", "1", 22.4, 8, count=7, needs_support=True, support_group=()),
+    ])
+    assert not oversized and len(plates) == 1
+    items = plates[0]["items"]
+    assert len(items) == 11
+    for a, x, y, w, d in items:
+        for b, u, v, r, s in items:
+            if a != b:
+                assert max(x-u-r, u-x-w, y-v-s, v-y-d) >= pack.MIX_SUPPORT_BLOCK_GAP
+
+
 def test_support_groups_are_only_mixed_with_support_groups():
     plates, _, _ = run([
         inst("a.dat", "1", 15, 15, count=2, needs_support=True),

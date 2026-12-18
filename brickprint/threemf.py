@@ -12,6 +12,8 @@ from xml.sax.saxutils import escape as _sax_escape
 import numpy as np
 
 from .pack import plate_colors, plate_name as _plate_name
+from .project import _apply, read_project
+from .settings import norm
 
 NS = (
     'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
@@ -200,6 +202,39 @@ def _matrix(x: float, y: float) -> str:
     return f"1 0 0 {x:.4f} 0 1 0 {y:.4f} 0 0 1 0 0 0 0 1"
 
 
+def support_group(mesh):
+    """Only pieces with identical object overrides can share a support tree."""
+    return tuple(sorted((mesh.get("object_meta") or {}).items()))
+
+
+def _project_objects(plate, meshes, per_part):
+    """Keep tree supports shared only among pieces with identical overrides."""
+    objects = _plate_objects(plate, _plate_name(plate), per_part=per_part and not plate.get("support"))
+    for obj in objects:
+        if not obj.get("_legacy_support") or not obj.get("auto_support"):
+            yield obj
+            continue
+        groups = {}
+        for item in obj["items"]:
+            key = support_group(meshes[item[0]])
+            groups.setdefault(key, []).append(item)
+        for idx, (meta, items) in enumerate(groups.items(), 1):
+            name = obj["name"] if len(groups) == 1 else f"{obj['name']} #{idx}"
+            yield dict(obj, name=name, items=items, metadata=dict(meta))
+
+
+def expected_support_settings(cfg, plates, meshes):
+    """Record required object values independently of the exported XML."""
+    expected = {}
+    for pid, plate in enumerate(plates, 1):
+        if not plate.get("support"):
+            continue
+        for obj in _project_objects(plate, meshes, False):
+            required = {**obj["metadata"], **support_metadata(cfg)}
+            expected.setdefault(str(pid), {})[obj["name"]] = required
+    return expected
+
+
 def _merge_bands(bands: list[tuple[float, float, dict]]) -> list[tuple[float, float, dict]]:
     """Merge height-range bands from multiple parts in a merged Bambu object
     into sorted, non-overlapping ``(z0, z1, opts)`` ranges."""
@@ -302,8 +337,7 @@ def write_project(
     plate_objs: list[list[dict]] = []
     next_id = 1
     for plate in plates:
-        name = _plate_name(plate)
-        objs = _plate_objects(plate, name, per_part=per_part and not plate.get("support"))
+        objs = list(_project_objects(plate, meshes, per_part))
         plate_objs.append(objs)
         files = sorted({it[0] for o in objs for it in o["items"]})
         auto_files = {it[0] for o in objs if o.get("auto_support") for it in o["items"]} if blockers else set()
@@ -409,6 +443,7 @@ def write_project(
                 path = f"/3D/Objects/plate_{pi + 1:02d}.model"
                 blk = plate_blk[pi] if obj.get("auto_support") else {}
                 need_parts = any(meshes[it[0]].get("part_meta") or it[0] in plate_enf[pi]
+                                 or (obj.get("auto_support") and meshes[it[0]].get("object_meta"))
                                  or meshes[it[0]].get("rib") is not None or it[0] in blk
                                  for it in obj["items"])
                 for part_file, x, y, w, d in obj["items"]:
@@ -488,10 +523,9 @@ def write_project(
                 if len(obj["items"]) == 1 and meshes[obj["items"][0][0]].get("object_meta"):
                     meta = {**meshes[obj["items"][0][0]]["object_meta"], **meta}
                 if obj.get("_legacy_support"):
-                    meta_xml = _support_metadata(plate, cfg)
-                else:
-                    meta_xml = "".join(f'<metadata key="{xml_escape(k)}" value="{xml_escape(v)}"/>'
-                                       for k, v in meta.items())
+                    meta = {**meta, **support_metadata(cfg)} if obj.get("auto_support") else {}
+                meta_xml = "".join(f'<metadata key="{xml_escape(k)}" value="{xml_escape(v)}"/>'
+                                   for k, v in meta.items())
                 objects.append(
                     f'<object id="{oid}"><metadata key="name" value="{xml_escape(obj["name"])}"/>'
                     f'<metadata key="extruder" value="{color_slot[obj["color_id"]] if "color_id" in obj else extruder}"/>'
@@ -553,97 +587,70 @@ def write_project(
     return out_path
 
 
-def validate_project(path: Path, bed: float, depth: float) -> dict:
-    """Parse the generated project and check every plate's world bbox."""
-    import xml.etree.ElementTree as ET
+def object_setting_errors(plate, settings, expected):
+    """Check overrides after serialization, including Bambu normalization."""
+    required_by_name = expected.get(str(plate["id"]), {})
+    if not required_by_name:
+        return []
+    errors = []
+    objects = {o["meta"].get("name"): o["meta"] for o in plate["objects"] if o["printable"]}
+    for name, required in required_by_name.items():
+        if name not in objects:
+            errors.append(f"{name}: missing printable object")
+            continue
+        for key, value in required.items():
+            actual = objects[name].get(key, settings.get(key))
+            if norm(actual) != norm(value):
+                errors.append(f"{name}: expected {key}={value}, got {actual!r}")
+    return errors
 
-    ns = {"c": "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"}
-    mesh = {}
-    with zipfile.ZipFile(path) as z:
-        for name in [n for n in z.namelist() if n.startswith("3D/Objects/")]:
-            root = ET.fromstring(z.read(name))
-            res_el = root.find("c:resources", ns)
-            objs = res_el.findall("c:object", ns) if res_el is not None else root.findall(".//c:object", ns)
-            for obj in objs:
-                m_el = obj.find("c:mesh", ns)
-                vs_el = m_el.find("c:vertices", ns) if m_el is not None else None
-                ts_el = m_el.find("c:triangles", ns) if m_el is not None else None
-                vs = vs_el if vs_el is not None else obj.findall(".//c:vertex", ns)
-                xs = [float(v.attrib["x"]) for v in vs]
-                ys = [float(v.attrib["y"]) for v in vs]
-                zs = [float(v.attrib["z"]) for v in vs]
-                ntris = len(ts_el) if ts_el is not None else len(obj.findall(".//c:triangle", ns))
-                mesh[(name, obj.attrib["id"])] = (
-                    np.array([min(xs), min(ys), min(zs)], dtype=np.float64),
-                    np.array([max(xs), max(ys), max(zs)], dtype=np.float64),
-                    ntris,
-                )
-        root = ET.fromstring(z.read("3D/3dmodel.model"))
-        ms = ET.fromstring(z.read("Metadata/model_settings.config"))
-    plate_comps = {}
-    for obj in root.findall(".//c:object", ns):
-        comps = []
-        for c in obj.findall(".//c:component", ns):
-            path_attr = c.get("{http://schemas.microsoft.com/3dmanufacturing/production/2015/06}path").lstrip("/")
-            comps.append((path_attr, c.get("objectid"), [float(x) for x in c.get("transform").split()]))
-        plate_comps[obj.get("id")] = comps
-    # build-item translation relative to the plate's grid origin (0 for the
-    # raw writer).  Bambu's re-export moves the placement into the item for
-    # every one-component object, including a plate's only object: it centres
-    # the mesh on its own origin (Enzo 8652 "White 1 of 1": item = origin +
-    # (22, 10, 1.6), component at 0).  The offset is 0 everywhere else, so it
-    # is applied on every plate.
-    items = {}
-    for it in root.findall(".//c:build/c:item", ns):
-        tr = [float(x) for x in (it.get("transform") or "1 0 0 0 1 0 0 0 1 0 0 0").split()]
-        items[it.get("objectid")] = np.array(tr[9:12])
-    n_plates = len(ms.findall("plate"))
-    cols = math.ceil(math.sqrt(max(n_plates, 1)))
-    enforcer_ids = {p.get("id") for p in ms.iter("part") if p.get("subtype") != "normal_part"}
+
+def validate_project(path: Path, bed: float, depth: float, height: float | None = None,
+                     expected_objects: dict | None = None) -> dict:
+    """Validate actual vertices after both component and build-item transforms."""
+    project = read_project(path, require_settings=False)
+    settings = project["settings"]
+    limits = [float(v) for v in (height, settings.get("printable_height")) if v is not None]
+    max_z = min(limits) if limits else math.inf
+    cols = math.ceil(math.sqrt(max(len(project["plates"]), 1)))
     plates = []
-    bad = 0
-    for pl in ms.findall("plate"):
-        pid = int(pl.find("metadata[@key='plater_id']").get("value"))
-        name = pl.find("metadata[@key='plater_name']").get("value")
-        oids = [mi.find("metadata[@key='object_id']").get("value") for mi in pl.findall("model_instance")]
+    for plate in project["plates"]:
+        pid = plate["id"]
         origin = np.array([((pid - 1) % cols) * bed * 1.2, -((pid - 1) // cols) * depth * 1.2, 0.0])
-        comps_all = [(c, oid) for oid in oids for c in plate_comps[oid] if c[1] not in enforcer_ids]
-        lo = np.full(3, 1e9)
-        hi = np.full(3, -1e9)
-        tris = 0
-        for (path_attr, cid, tr), oid in comps_all:
-            mn, mx, t = mesh[(path_attr, cid)]
-            T = np.array(tr).reshape(4, 3)
-            R, tv = T[:3, :3], T[3, :]
-            corners = np.array([[x, y, z] for x in (mn[0], mx[0]) for y in (mn[1], mx[1]) for z in (mn[2], mx[2])])
-            # 3MF Core Spec §3.3: 4x3 row-vector transform [x y z 1] * M -> corners @ R + tv
-            W = corners @ R + tv
-            if oid in items:
-                W = W + (items[oid] - origin)
-            lo = np.minimum(lo, W.min(axis=0))
-            hi = np.maximum(hi, W.max(axis=0))
-            tris += t
-        size = hi - lo
-        ok = (
-            lo[0] >= -0.02 and lo[1] >= -0.02
-            and hi[0] <= bed + 0.02 and hi[1] <= depth + 0.02
-            and abs(lo[2]) < 0.02
-        )
-        if not ok:
-            bad += 1
+        lo = np.full(3, np.inf)
+        hi = np.full(3, -np.inf)
+        tris = components = parts = 0
+        for obj in plate["objects"]:
+            if not obj["printable"]:
+                continue
+            for part in obj["parts"]:
+                if part["subtype"] != "normal_part":
+                    continue
+                vertices, faces = project["meshes"][part["mesh"]]
+                world = _apply(part["M"], vertices) - origin
+                lo = np.minimum(lo, world.min(axis=0))
+                hi = np.maximum(hi, world.max(axis=0))
+                tris += len(faces)
+                components += 1
+                parts += int(not part["rib"])
+        errors = object_setting_errors(plate, settings, expected_objects or {})
+        if not parts:
+            errors.append("no printable parts")
+            lo = hi = np.zeros(3)
+        elif not (lo[0] >= -0.02 and lo[1] >= -0.02 and abs(lo[2]) < 0.02
+                  and hi[0] <= bed + 0.02 and hi[1] <= depth + 0.02 and hi[2] <= max_z + 0.02):
+            errors.append(f"outside build volume {bed:g} x {depth:g} x {max_z:g} mm or above bed")
         plates.append({
-            "id": pid,
-            "name": name,
-            "components": len(comps_all),
-            "size": [float(x) for x in size],
-            "min": [float(x) for x in lo],
-            "triangles": tris,
-            "ok": bool(ok),
+            "id": pid, "name": plate["name"], "components": components, "parts": parts,
+            "size": (hi - lo).tolist(), "min": lo.tolist(), "triangles": tris,
+            "ok": not errors, "errors": errors,
         })
+    if not plates:
+        raise ValueError("project has no plates")
     return {
         "plates": plates,
         "plate_count": len(plates),
-        "bad_plates": bad,
+        "bad_plates": sum(not p["ok"] for p in plates),
         "components": sum(p["components"] for p in plates),
         "triangles": sum(p["triangles"] for p in plates),
     }

@@ -144,6 +144,39 @@ class SupportsOn(Base):
         with self.assertRaises(RuntimeError):
             self.run_verify(slicer)
 
+    def test_every_pass_requires_output_and_success(self):
+        for concurrent in (True, False):
+            for tag in ("new", "supports_off", "reference"):
+                for reason in ("timeout", "missing", "empty"):
+                    with self.subTest(tag=tag, reason=reason, concurrent=concurrent):
+                        def slicer(bambu, src, outdir, ids, **kwargs):
+                            if Path(outdir).name != tag:
+                                return {1: self.gcode}, "", {}
+                            if reason == "timeout":
+                                return {1: self.gcode}, "", {1: "timeout"}
+                            if reason == "missing":
+                                return {}, "", {}
+                            empty = self.d / "empty.gcode"
+                            empty.touch()
+                            return {1: empty}, "", {}
+
+                        result = self.run_verify(slicer, concurrent=concurrent, reference=self.project)
+                        self.assertFalse(result["ok"])
+                        self.assertIn("timeout" if reason == "timeout" else "no G-code",
+                                      " ".join(result["errors"]))
+
+    def test_reused_workdir_cannot_supply_a_missing_slice(self):
+        with mock.patch.object(verify, "slice_project", return_value=(0, "")):
+            _, _, failures = verify.slice_plates("bambu", self.project, self.d, [1])
+        self.assertIn(1, failures)
+
+    def test_successful_slice_cannot_clear_missing_build_inventory(self):
+        self.project.with_name("set_hoth_report.json").write_text(
+            json.dumps({"requested_parts": 4, "placed_parts": 1}))
+        result = self.run_verify(Slicer(self.gcode, {}))
+        self.assertFalse(result["ok"])
+        self.assertIn("incomplete build: 1 of 4 parts placed", result["errors"])
+
 
 class SameSliceInput(Base):
     def test_cases(self):

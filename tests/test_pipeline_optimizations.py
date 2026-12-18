@@ -221,6 +221,53 @@ def test_slice_cache_keys_uuid_invariant_and_filter_invariant(tmp_path):
     assert val["plate_count"] == 2 and val["bad_plates"] == 0
 
 
+def _rewrite_3mf(src, dst, replacements):
+    with zipfile.ZipFile(src) as z, zipfile.ZipFile(dst, "w") as out:
+        for name in z.namelist():
+            raw = z.read(name)
+            for old, new in replacements.get(name, []):
+                assert old in raw
+                raw = raw.replace(old, new, 1)
+            out.writestr(name, raw)
+    return dst
+
+
+def test_cache_and_filter_respect_individual_instances(tmp_path):
+    root = "3D/3dmodel.model"
+    path = _make_valid_3mf(tmp_path / "input.3mf", [{}, {}])
+    shared = _rewrite_3mf(path, tmp_path / "shared.3mf", {
+        root: [(b'<item objectid="3"', b'<item objectid="1"')],
+        "Metadata/model_settings.config": [
+            (b'key="object_id" value="3"/><metadata key="instance_id" value="0"',
+             b'key="object_id" value="1"/><metadata key="instance_id" value="1"'),
+            (b'object_id="3" instance_id="0"', b'object_id="1" instance_id="1"')],
+    })
+    keys = slice_cache.plate_keys(shared, "v")
+    for i, change in enumerate([(b'printable="1"', b'printable="0"'),
+                                (b'1 10 10 0"', b'1 20 10 0"')]):
+        changed = _rewrite_3mf(shared, tmp_path / f"changed{i}.3mf", {root: [change]})
+        new = slice_cache.plate_keys(changed, "v")
+        assert new[1] != keys[1] and new[2] == keys[2]
+    subset = tmp_path / "subset.3mf"
+    assert slice_cache.filter_plates_3mf(shared, subset, [2]) == {1: 2}
+    assert slice_cache.plate_keys(subset, "v")[1] == keys[2]
+    stats = threemf.validate_project(subset, 180, 180, 180)
+    assert stats["plates"][0]["min"] == [10, 10, 0]
+    assert stats["plates"][0]["parts"] == 1
+
+
+def test_validate_build_item_rotation_and_height(tmp_path):
+    path = _make_valid_3mf(tmp_path / "tall.3mf", [{"z": 200, "x": 2}])
+    assert threemf.validate_project(path, 180, 180, 180)["bad_plates"] == 1
+    assert threemf.validate_project(path, 180, 180, 210)["bad_plates"] == 0
+    # Rotate 90 degrees about Z. The Y edge now runs from x=2 to x=-6.
+    rotated = _rewrite_3mf(path, tmp_path / "rotated.3mf", {
+        "3D/3dmodel.model": [(b'1 0 0 0 1 0 0 0 1 2 10 0"', b'0 1 0 -1 0 0 0 0 1 2 10 0"')]})
+    stats = threemf.validate_project(rotated, 180, 180, 210)
+    assert stats["bad_plates"] == 1
+    assert stats["plates"][0]["min"] == [-6, 10, 0]
+
+
 def test_slice_cache_put_get_corruption_and_eviction(tmp_path):
     cache_root = tmp_path / "gcode_cache"
     g_ok = tmp_path / "plate_1.gcode"
